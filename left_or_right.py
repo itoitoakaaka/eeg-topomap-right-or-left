@@ -1,46 +1,88 @@
-# left_or_right_fixed.py
-import mne
+"""Classify left- vs right-hand motor imagery from PhysioNet EEGBCI data.
+
+This is a compact, reproducible demonstration using MNE-Python and scikit-learn.
+Features are band-power estimates (8-30 Hz) computed per epoch and channel.
+"""
+
 import numpy as np
-from sklearn.model_selection import train_test_split
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score
-
+import mne
 from mne.datasets import eegbci
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
-# EDFファイル読み込み (MNEのサンプルデータセットを使用)
-# Subject 1, Run 1 (Baseline, eyes open)
-edf_path = eegbci.load_data(1, 1)[0]
-raw = mne.io.read_raw_edf(edf_path, preload=True)
 
-# バンドパスフィルタリング
-raw.filter(l_freq=1., h_freq=40.)
+SUBJECT = 7
+RUNS = [4, 8, 12]  # imagined left/right fist movements
+FMIN, FMAX = 8.0, 30.0
 
-# PSD（Power Spectral Density）計算：α〜β帯域(8-30Hz)
-psd = raw.compute_psd(fmin=8, fmax=30)  # 最新MNEではPSDEstimationオブジェクトを返す
-psds = psd.get_data()                    # ndarray (channels x frequencies)
-freqs = psd.freqs                         # 周波数配列
 
-# 特徴量生成（チャンネルごとの平均PSD）
-features = np.mean(psds, axis=1).reshape(1, -1)  # サンプル1個の例
+def load_epochs(subject=SUBJECT, runs=RUNS):
+    files = eegbci.load_data(subject, runs)
+    raws = [mne.io.read_raw_edf(path, preload=True, verbose=False) for path in files]
+    raw = mne.concatenate_raws(raws)
 
-# ラベル（仮に左手=0, 右手=1 とする）
-labels = np.array([0])  # EDFごとにラベルを設定してください
+    eegbci.standardize(raw)
+    montage = mne.channels.make_standard_montage("standard_1005")
+    raw.set_montage(montage, on_missing="ignore")
+    raw.filter(FMIN, FMAX, fir_design="firwin", verbose=False)
 
-# 学習用データが複数ある場合
-# X = np.vstack([...])
-# y = np.hstack([...])
+    events, event_dict = mne.events_from_annotations(raw, verbose=False)
+    wanted = {label: event_dict[label] for label in ("T1", "T2") if label in event_dict}
+    if len(wanted) != 2:
+        raise RuntimeError(f"Expected T1/T2 annotations, found: {event_dict}")
 
-# データ分割（ここではサンプル1なので意味はなし、複数サンプル時に使用）
-# X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+    epochs = mne.Epochs(
+        raw,
+        events,
+        event_id=wanted,
+        tmin=0.0,
+        tmax=4.0,
+        baseline=None,
+        preload=True,
+        picks="eeg",
+        reject_by_annotation=True,
+        verbose=False,
+    )
+    return epochs
 
-# モデル作成と学習
-clf = RandomForestClassifier()
-# clf.fit(X_train, y_train)
 
-# 予測例
-# y_pred = clf.predict(X_test)
-# print("Accuracy:", accuracy_score(y_test, y_pred))
+def make_features(epochs):
+    spectrum = epochs.compute_psd(
+        method="welch",
+        fmin=FMIN,
+        fmax=FMAX,
+        n_fft=256,
+        verbose=False,
+    )
+    psd = spectrum.get_data()  # epochs x channels x frequencies
+    x = np.log10(psd.mean(axis=-1) + np.finfo(float).eps)
 
-print("PSD shape:", psds.shape)
-print("Frequencies:", freqs)
-print("Features shape:", features.shape)
+    event_codes = epochs.events[:, -1]
+    t1_code = epochs.event_id["T1"]
+    y = (event_codes != t1_code).astype(int)  # T1=0, T2=1
+    return x, y
+
+
+def main():
+    epochs = load_epochs()
+    x, y = make_features(epochs)
+
+    model = Pipeline(
+        [
+            ("scale", StandardScaler()),
+            ("clf", LogisticRegression(max_iter=2000)),
+        ]
+    )
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    scores = cross_val_score(model, x, y, cv=cv, scoring="accuracy")
+
+    print(f"Epochs: {len(y)}")
+    print(f"Features: {x.shape[1]} channels")
+    print(f"5-fold CV accuracy: {scores.mean():.3f} ± {scores.std():.3f}")
+    print(f"Chance level: {max(np.mean(y == 0), np.mean(y == 1)):.3f}")
+
+
+if __name__ == "__main__":
+    main()
