@@ -1,50 +1,83 @@
-import os
+"""Visualize sensorimotor-rhythm topographies for left/right motor imagery."""
+
+import matplotlib.pyplot as plt
 import mne
 import numpy as np
-import matplotlib.pyplot as plt
-
 from mne.datasets import eegbci
 
-# Subject 7, runs 3, 7, 11 (Motor imagery: left vs right hand)
-runs = [3, 7, 11]
-edf_files = eegbci.load_data(7, runs)
 
-if len(edf_files) == 0:
-    raise RuntimeError("EDFファイルが見つかりませんでした。")
+SUBJECT = 7
+RUNS = [4, 8, 12]
+FMIN, FMAX = 8.0, 30.0
 
-raws = []
 
-for f in edf_files:
-    print(f"Processing {f}...")
-    raw = mne.io.read_raw_edf(f, preload=True)
+def load_epochs():
+    files = eegbci.load_data(SUBJECT, RUNS)
+    raws = [mne.io.read_raw_edf(path, preload=True, verbose=False) for path in files]
+    raw = mne.concatenate_raws(raws)
 
-    raw.rename_channels(lambda x: x.strip('.'))
-    montage = mne.channels.make_standard_montage('standard_1020')
-    raw.set_montage(montage, match_case=False, on_missing='ignore')
-    raw.filter(1, 40)
-    raws.append(raw)
+    eegbci.standardize(raw)
+    montage = mne.channels.make_standard_montage("standard_1005")
+    raw.set_montage(montage, on_missing="ignore")
+    raw.filter(FMIN, FMAX, fir_design="firwin", verbose=False)
 
-# 共通チャンネルのみ残す
-common_chs = set(raws[0].ch_names)
-for raw in raws[1:]:
-    common_chs &= set(raw.ch_names)
-common_chs = list(common_chs)
-raws = [r.pick_channels(common_chs) for r in raws]
-
-# PSD計算（新しいMNEでは raw.get_data() と psd_array_welch を使う）
-psds = []
-for raw in raws:
-    data = raw.get_data()  # shape: n_ch x n_times
-    psd, freqs = mne.time_frequency.psd_array_welch(
-        data, sfreq=raw.info['sfreq'], fmin=1, fmax=40, n_fft=2048
+    events, event_dict = mne.events_from_annotations(raw, verbose=False)
+    wanted = {label: event_dict[label] for label in ("T1", "T2") if label in event_dict}
+    epochs = mne.Epochs(
+        raw,
+        events,
+        event_id=wanted,
+        tmin=0.0,
+        tmax=4.0,
+        baseline=None,
+        preload=True,
+        picks="eeg",
+        reject_by_annotation=True,
+        verbose=False,
     )
-    psds.append(psd)
+    return epochs
 
-psds = np.array(psds)  # n_files x n_ch x n_freq
-psd_mean_ch = np.mean(psds, axis=(0, 2))  # チャンネルごとに平均
 
-plt.figure(figsize=(6, 5))
-mne.viz.plot_topomap(psd_mean_ch, raws[0].info, show=True)
-plt.title("Average PSD Topomap (1-40 Hz)")
-plt.savefig("topomap_result.png")
-# plt.show()
+def condition_power(epochs, condition):
+    spectrum = epochs[condition].compute_psd(
+        method="welch",
+        fmin=FMIN,
+        fmax=FMAX,
+        n_fft=256,
+        verbose=False,
+    )
+    psd = spectrum.get_data()  # epochs x channels x frequencies
+    return 10.0 * np.log10(psd.mean(axis=(0, 2)) + np.finfo(float).eps)
+
+
+def main():
+    epochs = load_epochs()
+    powers = {
+        "T1": condition_power(epochs, "T1"),
+        "T2": condition_power(epochs, "T2"),
+    }
+
+    all_values = np.concatenate(list(powers.values()))
+    vlim = (float(np.min(all_values)), float(np.max(all_values)))
+
+    fig, axes = plt.subplots(1, 2, figsize=(9, 4))
+    for ax, condition in zip(axes, ("T1", "T2")):
+        image, _ = mne.viz.plot_topomap(
+            powers[condition],
+            epochs.info,
+            axes=ax,
+            show=False,
+            vlim=vlim,
+            cmap="RdBu_r",
+        )
+        ax.set_title(f"{condition} motor imagery (8-30 Hz)")
+
+    fig.colorbar(image, ax=axes, shrink=0.75, label="Band power (dB)")
+    fig.suptitle("PhysioNet EEGBCI: sensorimotor-rhythm topographies")
+    fig.subplots_adjust(wspace=0.25, top=0.80, right=0.88)
+    fig.savefig("topomap_result.png", dpi=200, bbox_inches="tight")
+    print("Saved topomap_result.png")
+
+
+if __name__ == "__main__":
+    main()
